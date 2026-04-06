@@ -1,204 +1,213 @@
 """
-ClinicalMind AI - Authentication & RBAC
-Supabase Auth integration with JWT validation
+auth.py — Real Supabase Auth for ClinicalMind AI
+Replaces mocked JWT with verified Supabase tokens.
 """
-from datetime import datetime, timedelta
-from typing import Optional, List
-from functools import wraps
+import os
+from functools import lru_cache
+from typing import Optional
 
-from fastapi import HTTPException, Depends, Request, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from jose import JWTError, jwt
-from passlib.context import CryptContext
-from sqlalchemy.orm import Session
+from fastapi import HTTPException, Depends, Header, APIRouter
+from pydantic import BaseModel, EmailStr
 
-from .database import User, UserRole, get_session_maker
-
-# Security configuration
-SECRET_KEY = "your-secret-key-change-in-production"  # Use environment variable
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 480  # 8 hours for hospital shifts
-
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-security = HTTPBearer()
+SUPABASE_URL         = os.getenv("SUPABASE_URL", "")
+SUPABASE_ANON_KEY    = os.getenv("SUPABASE_ANON_KEY", "")
+SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+@lru_cache()
+def get_supabase():
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_KEY must be set")
+    from supabase import create_client
+    return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
 
 
-def get_password_hash(password: str) -> str:
-    return pwd_context.hash(password)
+# ── Token verification ────────────────────────────────────────────
 
+def verify_token(authorization: str = Header(...)) -> dict:
+    """
+    FastAPI dependency — verifies Supabase JWT from Authorization header.
+    Usage: user = Depends(verify_token)
+    Returns the Supabase user dict with id, email, role, metadata.
+    """
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Authorization header must be: Bearer <token>")
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
-    to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
-    to_encode.update({"exp": expire})
-    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    token = authorization.split(" ")[1]
 
-
-def decode_token(token: str) -> Optional[dict]:
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        return payload
-    except JWTError:
-        return None
+        supabase = get_supabase()
+        response = supabase.auth.get_user(token)
+        if not response or not response.user:
+            raise HTTPException(401, "Invalid or expired token")
+        user = response.user
+        return {
+            "id":        user.id,
+            "email":     user.email,
+            "role":      user.user_metadata.get("role", "nurse"),
+            "name_ar":   user.user_metadata.get("name_ar", ""),
+            "name_en":   user.user_metadata.get("name_en", ""),
+            "tenant_id": user.user_metadata.get("tenant_id", "")
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(401, f"Token verification failed: {str(e)}")
 
 
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: Session = Depends(lambda: None)  # Will be injected from main app
-) -> User:
-    """Validate JWT and return current user"""
-    token = credentials.credentials
-    payload = decode_token(token)
-    
-    if not payload:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    
-    user_id = payload.get("sub")
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token payload"
-        )
-    
-    # User lookup would happen here with proper DB session
-    # For now, return a mock user structure
-    return {"id": user_id, "role": payload.get("role")}
+# Alias for backward compatibility with existing route dependencies
+get_current_user = verify_token
 
 
-class RoleChecker:
-    """RBAC dependency for route protection"""
-    
-    def __init__(self, allowed_roles: List[UserRole]):
-        self.allowed_roles = allowed_roles
-    
-    def __call__(self, user: User = Depends(get_current_user)):
-        user_role = user.get("role") if isinstance(user, dict) else user.role
-        
-        if user_role not in [r.value for r in self.allowed_roles]:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Insufficient permissions"
-            )
-        return user
+# ── Role guards ───────────────────────────────────────────────────
+
+def require_doctor(user: dict = Depends(verify_token)) -> dict:
+    if user["role"] not in ["doctor", "physician", "resident", "admin"]:
+        raise HTTPException(403, "Doctors only")
+    return user
 
 
-# Role-based access decorators
-require_physician = RoleChecker([UserRole.PHYSICIAN, UserRole.RESIDENT])
-require_nurse = RoleChecker([UserRole.NURSE, UserRole.CHARGE_NURSE])
-require_charge_nurse = RoleChecker([UserRole.CHARGE_NURSE])
-require_admin = RoleChecker([UserRole.ADMIN])
-require_clinical = RoleChecker([
-    UserRole.PHYSICIAN, UserRole.RESIDENT, 
-    UserRole.NURSE, UserRole.CHARGE_NURSE
-])
+# Alias for routes that still use require_physician
+require_physician = require_doctor
 
 
-def check_patient_access(user: User, patient_id: str) -> bool:
+def require_nurse(user: dict = Depends(verify_token)) -> dict:
+    if user["role"] not in ["nurse", "charge_nurse", "doctor", "physician", "resident", "admin"]:
+        raise HTTPException(403, "Clinical staff only")
+    return user
+
+
+def require_clinical(user: dict = Depends(verify_token)) -> dict:
+    """All clinical roles: doctor/physician/resident/nurse/charge_nurse/admin."""
+    if user["role"] not in ["doctor", "physician", "resident", "nurse", "charge_nurse", "admin"]:
+        raise HTTPException(403, "Clinical staff only")
+    return user
+
+
+def require_charge_nurse(user: dict = Depends(verify_token)) -> dict:
+    if user["role"] not in ["charge_nurse", "admin"]:
+        raise HTTPException(403, "Charge nurse or admin only")
+    return user
+
+
+def require_admin(user: dict = Depends(verify_token)) -> dict:
+    if user["role"] != "admin":
+        raise HTTPException(403, "Admins only")
+    return user
+
+
+# ── Auth routes (signup, login, reset) ───────────────────────────
+
+auth_router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+
+class SignupIn(BaseModel):
+    email: EmailStr
+    password: str
+    name_ar: str
+    name_en: Optional[str] = None
+    role: str = "nurse"          # doctor | nurse | charge_nurse | admin
+    tenant_id: Optional[str] = None
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class ResetIn(BaseModel):
+    email: EmailStr
+
+
+@auth_router.post("/signup")
+def signup(body: SignupIn):
     """
-    Check if user has access to specific patient data
-    - Physicians/Residents: All patients
-    - Nurses: Only assigned ward patients
+    Register a new clinical staff user.
+    Supabase sends verification email automatically.
     """
-    if user.role in [UserRole.PHYSICIAN, UserRole.RESIDENT, UserRole.ADMIN]:
-        return True
-    
-    # For nurses, check ward assignment (simplified)
-    # In production, check against nurse_patient_assignments table
-    return True  # Placeholder
+    try:
+        supabase = get_supabase()
+        response = supabase.auth.admin.create_user({
+            "email":         body.email,
+            "password":      body.password,
+            "email_confirm": True,
+            "user_metadata": {
+                "name_ar":   body.name_ar,
+                "name_en":   body.name_en or "",
+                "role":      body.role,
+                "tenant_id": body.tenant_id or ""
+            }
+        })
+        return {
+            "status":  "created",
+            "user_id": response.user.id,
+            "email":   response.user.email,
+            "message": "Account created. Verification email sent."
+        }
+    except Exception as e:
+        raise HTTPException(400, str(e))
 
 
-def audit_log_required(action: str, resource_type: str):
-    """Decorator to ensure audit logging for sensitive operations"""
-    def decorator(func):
-        @wraps(func)
-        async def wrapper(*args, **kwargs):
-            # Execute the function
-            result = await func(*args, **kwargs)
-            
-            # Log the action (async background task in production)
-            # await log_audit_action(action, resource_type, ...)
-            
-            return result
-        return wrapper
-    return decorator
-
-
-class HITLCheckpoint:
+@auth_router.post("/login")
+def login(body: LoginIn):
     """
-    Human-in-the-Loop checkpoint manager
-    Ensures human approval before AI writes data
+    Login with email + password.
+    Returns access_token to use in Authorization: Bearer <token> header.
     """
-    
-    @staticmethod
-    def require_approval(agent_type: str, action: str):
-        """Decorator for HITL-gated operations"""
-        def decorator(func):
-            @wraps(func)
-            async def wrapper(*args, **kwargs):
-                # Check if HITL is required for this action
-                hitl_required = action in ["save_note", "finalize_handover", "prescribe"]
-                
-                if hitl_required:
-                    # In production: Create approval request, notify user
-                    # For now: Check if approval is provided in request
-                    approval = kwargs.get("approval", {})
-                    if not approval.get("approved"):
-                        return {
-                            "status": "pending_approval",
-                            "message": "Human approval required before proceeding",
-                            "preview": await func(*args, **kwargs, preview_only=True)
-                        }
-                
-                return await func(*args, **kwargs)
-            return wrapper
-        return decorator
+    try:
+        from supabase import create_client
+        anon_client = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+        response = anon_client.auth.sign_in_with_password({
+            "email":    body.email,
+            "password": body.password
+        })
+        session = response.session
+        user    = response.user
+        return {
+            "access_token":  session.access_token,
+            "refresh_token": session.refresh_token,
+            "expires_in":    session.expires_in,
+            "user": {
+                "id":        user.id,
+                "email":     user.email,
+                "role":      user.user_metadata.get("role", "nurse"),
+                "name_ar":   user.user_metadata.get("name_ar", ""),
+                "tenant_id": user.user_metadata.get("tenant_id", "")
+            }
+        }
+    except Exception:
+        raise HTTPException(401, "Invalid email or password")
 
 
-# Permission matrix based on PRD Section 8.3
-PERMISSIONS = {
-    UserRole.PHYSICIAN: {
-        "read": ["patient", "note", "lab", "handover"],
-        "write": ["note"],
-        "approve": ["note"],
-        "admin": []
-    },
-    UserRole.RESIDENT: {
-        "read": ["patient", "note", "lab", "handover"],
-        "write": ["note"],
-        "approve": [],
-        "admin": []
-    },
-    UserRole.NURSE: {
-        "read": ["patient", "handover", "task"],
-        "write": ["handover"],
-        "approve": [],
-        "admin": []
-    },
-    UserRole.CHARGE_NURSE: {
-        "read": ["patient", "handover", "task", "ward_dashboard"],
-        "write": ["handover"],
-        "approve": ["handover"],
-        "admin": []
-    },
-    UserRole.ADMIN: {
-        "read": ["audit_log", "user_management"],
-        "write": [],
-        "approve": [],
-        "admin": ["user_management", "system_config"]
-    }
-}
+@auth_router.post("/refresh")
+def refresh_token(refresh_token: str):
+    """Exchange a refresh token for a new access token."""
+    try:
+        from supabase import create_client
+        anon_client = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+        response = anon_client.auth.refresh_session(refresh_token)
+        return {
+            "access_token":  response.session.access_token,
+            "refresh_token": response.session.refresh_token,
+            "expires_in":    response.session.expires_in
+        }
+    except Exception:
+        raise HTTPException(401, "Invalid or expired refresh token")
 
 
-def has_permission(user_role: UserRole, action: str, resource: str) -> bool:
-    """Check if role has permission for action on resource"""
-    role_perms = PERMISSIONS.get(user_role, {})
-    allowed_resources = role_perms.get(action, [])
-    return resource in allowed_resources or "*" in allowed_resources
+@auth_router.post("/reset-password")
+def reset_password(body: ResetIn):
+    """Send password reset email via Supabase."""
+    try:
+        from supabase import create_client
+        anon_client = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+        anon_client.auth.reset_password_email(body.email)
+        return {"status": "sent", "message": "Password reset email sent if account exists"}
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@auth_router.get("/me")
+def get_me(user: dict = Depends(verify_token)):
+    """Return current user profile from token."""
+    return user

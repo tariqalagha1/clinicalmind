@@ -19,7 +19,8 @@ from fastapi.security import HTTPBearer
 
 from .database import init_db, get_engine
 from .auth import (
-    get_current_user, require_clinical, require_physician, 
+    auth_router, verify_token as get_current_user,
+    require_clinical, require_physician,
     require_nurse, require_charge_nurse
 )
 from .agents.supervisor import supervisor_agent
@@ -62,7 +63,7 @@ app = FastAPI(
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],  # Next.js frontend
+    allow_origins=os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(","),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -71,7 +72,8 @@ app.add_middleware(
 # Security
 security = HTTPBearer()
 
-# Include API Key Management routes
+# Include routers
+app.include_router(auth_router)
 app.include_router(keys_router)
 app.include_router(key_management_router)
 
@@ -101,32 +103,6 @@ async def health_check():
         }
     }
 
-
-# ============================================================================
-# Authentication
-# ============================================================================
-
-@app.post("/auth/login")
-async def login(credentials: dict):
-    """Authenticate user and return JWT token"""
-    # In production: Validate against Supabase Auth
-    # For MVP: Mock authentication
-    return {
-        "access_token": "mock-jwt-token",
-        "token_type": "bearer",
-        "user": {
-            "id": "user-123",
-            "email": credentials.get("email"),
-            "role": "physician",
-            "full_name": "Dr. Ahmad Al-Saud"
-        }
-    }
-
-
-@app.get("/auth/me")
-async def get_me(user: dict = Depends(get_current_user)):
-    """Get current user profile"""
-    return user
 
 
 # ============================================================================

@@ -30,6 +30,10 @@ services:
       - SECRET_KEY=your-secret-key-change-in-production
       - ADMIN_SECRET=cm-admin-2026-KSA-7x9mQ2nR4vL8wP1j
       - DEBUG=true
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+      - SUPABASE_SERVICE_KEY=${SUPABASE_SERVICE_KEY}
+      - ALLOWED_ORIGINS=http://localhost:3000
     ports:
       - "8000:8000"
     volumes:
