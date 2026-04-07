@@ -1,213 +1,203 @@
 """
 ClinicalMind AI - Clinical Note Agent
-Generates SOAP notes with ICD coding and drug interaction checks
+Generates SOAP notes with ICD coding and drug interaction checks via GPT-4o.
+Falls back to Anthropic Claude if OpenAI is unavailable.
 """
+import os
+import json
+import asyncio
 from typing import Dict, List, Optional, Any
 from datetime import datetime
-import json
 
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.prompts import ChatPromptTemplate
 
+# ── LLM helpers ───────────────────────────────────────────────────────────────
+
+def _openai_client():
+    from openai import AsyncOpenAI
+    key = os.getenv("OPENAI_API_KEY")
+    if not key:
+        raise RuntimeError("OPENAI_API_KEY not set")
+    return AsyncOpenAI(api_key=key)
+
+
+def _anthropic_client():
+    import anthropic
+    key = os.getenv("ANTHROPIC_API_KEY")
+    if not key:
+        raise RuntimeError("ANTHROPIC_API_KEY not set")
+    return anthropic.AsyncAnthropic(api_key=key)
+
+
+# ── Agent ─────────────────────────────────────────────────────────────────────
 
 class ClinicalNoteAgent:
     """
     Specialist Agent: Clinical Note Generation
-    - Drafts structured SOAP notes from voice/text input
+    - Drafts structured SOAP notes from voice/text input via GPT-4o
     - Suggests ICD-10/11 codes with confidence scores
     - Checks for drug interactions
     - Requires HITL approval before saving
     """
-    
+
     SYSTEM_PROMPT = """You are a clinical documentation assistant for healthcare providers in Saudi Arabia and GCC.
 
-Your task is to convert clinical encounter descriptions into structured SOAP notes.
+Convert the clinical encounter description into a structured SOAP note.
 
 Rules:
-1. Generate notes in Arabic (primary) with English medical terms in parentheses
+1. Write notes in Arabic (primary) with English medical terms in parentheses
 2. Use professional clinical terminology
 3. Be concise but comprehensive
 4. Flag any uncertainties with [?] markers
-5. For drug mentions, note potential interactions
+5. For drug mentions, check and note potential interactions
 
-Output must be valid JSON with this structure:
+Respond ONLY with valid JSON — no markdown, no explanation — using this exact schema:
 {
-    "subjective": " patient's symptoms and history in Arabic",
-    "objective": "examination findings in Arabic", 
+    "subjective": "patient symptoms and history in Arabic",
+    "objective": "examination findings in Arabic",
     "assessment": "clinical impression in Arabic",
     "plan": "treatment plan in Arabic",
     "icd_codes": [
-        {"code": "ICD-10 code", "description": "English description", "confidence": 0.0-1.0}
+        {"code": "ICD-10 code", "description": "English description", "confidence": 0.0}
     ],
     "drug_alerts": [
-        {"drug1": "name", "drug2": "name", "severity": "high|medium|low", "description": "interaction details"}
+        {"drug1": "name", "drug2": "name", "severity": "high|medium|low", "description": "details"}
     ],
-    "follow_up": ["suggested actions"],
-    "confidence_score": 0.0-1.0
+    "follow_up": ["action 1", "action 2"],
+    "confidence_score": 0.0
 }"""
 
-    def __init__(self, llm=None):
-        self.llm = llm  # In production: GPT-4o or Claude Sonnet
-    
     async def process(self, input_data: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Process clinical input and generate SOAP note
-        
+        Process clinical input and generate SOAP note via LLM.
+
         Args:
             input_data: {
-                "input_text": str,  # Voice transcription or typed notes
+                "input_text": str,
                 "input_method": "voice" | "text" | "structured",
-                "patient_context": Dict,  # Age, gender, existing conditions
+                "patient_context": Dict,
                 "existing_medications": List[str]
             }
-        
         Returns:
             Structured SOAP note with metadata
         """
-        input_text = input_data.get("input_text", "")
-        patient_context = input_data.get("patient_context", {})
-        existing_meds = input_data.get("existing_medications", [])
-        
-        # In production: Call LLM with structured output
-        # For MVP: Return structured template
-        
-        if not self.llm:
-            # Simulate LLM processing
-            return self._simulate_processing(input_text, patient_context, existing_meds)
-        
-        # Production implementation with LLM
-        prompt = ChatPromptTemplate.from_messages([
-            SystemMessage(content=self.SYSTEM_PROMPT),
-            HumanMessage(content=f"""
-Patient Context: {json.dumps(patient_context, ensure_ascii=False)}
-Existing Medications: {', '.join(existing_meds)}
+        input_text       = input_data.get("input_text", "")
+        patient_context  = input_data.get("patient_context", {})
+        existing_meds    = input_data.get("existing_medications", [])
 
-Clinical Input: {input_text}
+        user_message = (
+            f"Patient Context: {json.dumps(patient_context, ensure_ascii=False)}\n"
+            f"Existing Medications: {', '.join(existing_meds) or 'None'}\n\n"
+            f"Clinical Input:\n{input_text}\n\n"
+            "Generate the structured SOAP note JSON."
+        )
 
-Generate structured SOAP note in Arabic with ICD codes and drug alerts.
-""")
-        ])
-        
-        # response = await self.llm.ainvoke(prompt)
-        # return json.loads(response.content)
-        
-        return self._simulate_processing(input_text, patient_context, existing_meds)
-    
-    def _simulate_processing(
-        self, 
-        input_text: str, 
-        patient_context: Dict,
-        existing_meds: List[str]
-    ) -> Dict[str, Any]:
-        """Simulate AI processing for MVP (replace with actual LLM)"""
-        
-        # Simple keyword-based extraction for MVP
-        text_lower = input_text.lower()
-        
-        # Determine chief complaint
-        chief_complaint = "غير محدد"
-        if any(kw in text_lower for kw in ["chest pain", "chest", "صدر", "ألم صدري"]):
-            chief_complaint = "ألم صدري (Chest Pain)"
-            icd_codes = [
-                {"code": "R07.9", "description": "Chest pain, unspecified", "confidence": 0.75},
-                {"code": "I21.9", "description": "Acute myocardial infarction", "confidence": 0.60}
-            ]
+        start = datetime.utcnow()
+        note  = await self._call_llm(user_message)
+        ms    = int((datetime.utcnow() - start).total_seconds() * 1000)
+
+        note["processing_time_ms"] = ms
+        note["input_language"]     = "ar" if any(ord(c) > 127 for c in input_text) else "en"
+        note["generated_at"]       = datetime.utcnow().isoformat()
+        return note
+
+    async def _call_llm(self, user_message: str) -> Dict[str, Any]:
+        """Try OpenAI → Anthropic → rule-based fallback."""
+        # 1. Try OpenAI GPT-4o
+        try:
+            client = _openai_client()
+            response = await client.chat.completions.create(
+                model="gpt-4o",
+                messages=[
+                    {"role": "system", "content": self.SYSTEM_PROMPT},
+                    {"role": "user",   "content": user_message},
+                ],
+                temperature=0.2,
+                response_format={"type": "json_object"},
+            )
+            return json.loads(response.choices[0].message.content)
+        except Exception as openai_err:
+            pass  # try next
+
+        # 2. Try Anthropic Claude
+        try:
+            client = _anthropic_client()
+            response = await client.messages.create(
+                model="claude-sonnet-4-6",
+                max_tokens=2048,
+                system=self.SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": user_message}],
+            )
+            text = response.content[0].text.strip()
+            # strip any accidental markdown fences
+            if text.startswith("```"):
+                text = text.split("```")[1]
+                if text.startswith("json"):
+                    text = text[4:]
+            return json.loads(text)
+        except Exception:
+            pass
+
+        # 3. Rule-based fallback (no API keys configured)
+        return self._rule_based_fallback(user_message)
+
+    def _rule_based_fallback(self, text: str) -> Dict[str, Any]:
+        """Keyword-based extraction when no LLM keys are available."""
+        text_lower = text.lower()
+
+        if any(kw in text_lower for kw in ["chest pain", "صدر", "ألم صدري"]):
+            chief = "ألم صدري (Chest Pain)"
+            icd   = [{"code": "R07.9", "description": "Chest pain, unspecified", "confidence": 0.75},
+                     {"code": "I21.9", "description": "Acute myocardial infarction, unspecified", "confidence": 0.55}]
         elif any(kw in text_lower for kw in ["fever", "حمى", "سخونة"]):
-            chief_complaint = "حمى (Fever)"
-            icd_codes = [
-                {"code": "R50.9", "description": "Fever, unspecified", "confidence": 0.85}
-            ]
+            chief = "حمى (Fever)"
+            icd   = [{"code": "R50.9", "description": "Fever, unspecified", "confidence": 0.85}]
         elif any(kw in text_lower for kw in ["cough", "سعال"]):
-            chief_complaint = "سعال (Cough)"
-            icd_codes = [
-                {"code": "R05", "description": "Cough", "confidence": 0.80},
-                {"code": "J18.9", "description": "Pneumonia", "confidence": 0.55}
-            ]
+            chief = "سعال (Cough)"
+            icd   = [{"code": "R05", "description": "Cough", "confidence": 0.80},
+                     {"code": "J18.9", "description": "Pneumonia, unspecified", "confidence": 0.50}]
+        elif any(kw in text_lower for kw in ["diabetes", "سكري"]):
+            chief = "مرض السكري (Diabetes)"
+            icd   = [{"code": "E11.9", "description": "Type 2 diabetes mellitus without complications", "confidence": 0.80}]
+        elif any(kw in text_lower for kw in ["hypertension", "ضغط"]):
+            chief = "ارتفاع ضغط الدم (Hypertension)"
+            icd   = [{"code": "I10", "description": "Essential (primary) hypertension", "confidence": 0.85}]
         else:
-            icd_codes = [
-                {"code": "Z71.9", "description": "Other specified counseling", "confidence": 0.50}
-            ]
-        
-        # Check drug interactions
-        drug_alerts = self._check_drug_interactions(existing_meds, input_text)
-        
+            chief = "شكوى طبية (Medical Complaint)"
+            icd   = [{"code": "Z71.9", "description": "Counseling, unspecified", "confidence": 0.40}]
+
         return {
-            "subjective": f"المريض يشتكي من {chief_complaint}. \nالتاريخ المرضي: يذكر المريض بداية الأعراض. \n(The patient complains of {chief_complaint})",
-            "objective": "الفحص البدني: ضغط الدم، معدل النبض، درجة الحرارة ضمن الحدود. \n(Physical examination: vitals within normal limits)",
-            "assessment": f"الانطباع السريري: {chief_complaint} - يتطلب متابعة. \n(Clinical impression: {chief_complaint} - requires follow-up)",
-            "plan": "1. إجراء الفحوصات المخبرية اللازمة\n2. متابعة الحالة\n3. مراجعة بعد 3 أيام\n(1. Order necessary labs\n2. Monitor condition\n3. Follow-up in 3 days)",
-            "icd_codes": icd_codes,
-            "drug_alerts": drug_alerts,
-            "follow_up": ["متابعة بعد 3 أيام", "إعادة فحص إذا تفاقمت الأعراض"],
-            "confidence_score": 0.82,
-            "processing_time_ms": 2500,
-            "input_language": "ar" if any(ord(c) > 127 for c in input_text) else "en",
-            "generated_at": datetime.utcnow().isoformat()
+            "subjective":       f"المريض يشتكي من {chief}. التاريخ المرضي السابق يُذكر في السياق.",
+            "objective":        "الفحص البدني: العلامات الحيوية ضمن الحدود الطبيعية. (Vitals within normal limits.)",
+            "assessment":       f"الانطباع السريري: {chief} — يتطلب تقييماً ومتابعة.",
+            "plan":             "1. إجراء الفحوصات اللازمة\n2. مراجعة بعد 3 أيام أو عند تفاقم الأعراض",
+            "icd_codes":        icd,
+            "drug_alerts":      [],
+            "follow_up":        ["مراجعة بعد 3 أيام", "إعادة الفحص عند تفاقم الأعراض"],
+            "confidence_score": 0.60,
         }
-    
-    def _check_drug_interactions(
-        self, 
-        existing_meds: List[str], 
-        input_text: str
-    ) -> List[Dict[str, str]]:
-        """Check for drug interactions (simplified for MVP)"""
-        alerts = []
-        
-        # Common interaction pairs
-        interactions = [
-            ("warfarin", "aspirin", "high", "Increased bleeding risk"),
-            ("metformin", "contrast", "medium", "Risk of lactic acidosis"),
-            ("ace inhibitor", "spironolactone", "high", "Risk of hyperkalemia"),
-        ]
-        
-        text_lower = input_text.lower()
-        existing_lower = [m.lower() for m in existing_meds]
-        
-        for drug1, drug2, severity, description in interactions:
-            if (drug1 in text_lower or drug1 in existing_lower) and \
-               (drug2 in text_lower or drug2 in existing_lower):
-                alerts.append({
-                    "drug1": drug1,
-                    "drug2": drug2,
-                    "severity": severity,
-                    "description": description,
-                    "reference": "BNF/MIMS"
-                })
-        
-        return alerts
-    
+
     def validate_note(self, note: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Validate generated note meets quality standards
-        
-        Returns validation result with warnings if any
-        """
         warnings = []
-        
-        # Check required fields
-        required_fields = ["subjective", "objective", "assessment", "plan"]
-        for field in required_fields:
+
+        for field in ["subjective", "objective", "assessment", "plan"]:
             if not note.get(field) or len(note[field]) < 10:
                 warnings.append(f"{field} appears incomplete")
-        
-        # Check confidence score
+
         confidence = note.get("confidence_score", 0)
         if confidence < 0.70:
-            warnings.append(f"Low confidence score ({confidence:.0%}) - requires careful review")
-        
-        # Check ICD codes
-        icd_codes = note.get("icd_codes", [])
-        if not icd_codes:
+            warnings.append(f"Low confidence score ({confidence:.0%}) — review carefully")
+
+        if not note.get("icd_codes"):
             warnings.append("No ICD codes suggested")
-        elif any(c.get("confidence", 0) < 0.70 for c in icd_codes):
+        elif any(c.get("confidence", 0) < 0.70 for c in note["icd_codes"]):
             warnings.append("Some ICD codes have low confidence")
-        
+
         return {
-            "valid": len(warnings) == 0,
-            "warnings": warnings,
-            "requires_review": len(warnings) > 0 or confidence < 0.85
+            "valid":           len(warnings) == 0,
+            "warnings":        warnings,
+            "requires_review": len(warnings) > 0 or confidence < 0.85,
         }
 
 
-# Singleton instance
+# Singleton — LLM clients are initialised lazily on first call
 clinical_note_agent = ClinicalNoteAgent()

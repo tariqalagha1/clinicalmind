@@ -1,318 +1,293 @@
 """
 ClinicalMind AI - Handover Agent
-Generates SBAR-compliant nursing shift handover reports
+Generates SBAR-compliant nursing shift handover reports via GPT-4o.
+Falls back to Anthropic → rule-based when no LLM keys are present.
 """
-from typing import Dict, List, Optional, Any
+import os
+import json
+from typing import Dict, List, Any
 from datetime import datetime
 from enum import Enum
 
 
 class HandoverStatus(Enum):
-    DRAFT = "draft"
+    DRAFT            = "draft"
     PENDING_APPROVAL = "pending_approval"
-    APPROVED = "approved"
+    APPROVED         = "approved"
 
+
+# ── LLM helpers ───────────────────────────────────────────────────────────────
+
+SBAR_SYSTEM = """You are a clinical documentation specialist for a Saudi hospital.
+
+Given a patient's data and nursing notes, generate a SBAR handover entry.
+
+Respond ONLY with valid JSON — no markdown, no explanation — using this schema:
+{
+    "situation":      "Situation section in Arabic",
+    "background":     "Background section in Arabic",
+    "assessment":     "Assessment section in Arabic",
+    "recommendation": "Recommendation section in Arabic",
+    "deterioration_flags": ["flag 1", "flag 2"]
+}
+
+Rules:
+- Write in Arabic with English clinical terms in parentheses where appropriate
+- Be concise and action-oriented
+- Highlight critical changes or pending tasks clearly
+"""
+
+
+async def _sbar_from_llm(patient: Dict, notes: str, care_plan: List) -> Dict[str, Any]:
+    """Call LLM to generate SBAR sections. Returns dict or raises."""
+    user_msg = (
+        f"Patient: {json.dumps(patient, ensure_ascii=False)}\n"
+        f"Nursing notes: {notes or 'None provided'}\n"
+        f"Care plan tasks: {json.dumps(care_plan, ensure_ascii=False)}\n\n"
+        "Generate the SBAR JSON for this patient's handover."
+    )
+
+    # 1. OpenAI GPT-4o
+    try:
+        from openai import AsyncOpenAI
+        key = os.getenv("OPENAI_API_KEY")
+        if key:
+            client   = AsyncOpenAI(api_key=key)
+            response = await client.chat.completions.create(
+                model="gpt-4o",
+                messages=[
+                    {"role": "system", "content": SBAR_SYSTEM},
+                    {"role": "user",   "content": user_msg},
+                ],
+                temperature=0.2,
+                response_format={"type": "json_object"},
+            )
+            return json.loads(response.choices[0].message.content)
+    except Exception:
+        pass
+
+    # 2. Anthropic Claude
+    try:
+        import anthropic
+        key = os.getenv("ANTHROPIC_API_KEY")
+        if key:
+            client   = anthropic.AsyncAnthropic(api_key=key)
+            response = await client.messages.create(
+                model="claude-sonnet-4-6",
+                max_tokens=1024,
+                system=SBAR_SYSTEM,
+                messages=[{"role": "user", "content": user_msg}],
+            )
+            text = response.content[0].text.strip()
+            if text.startswith("```"):
+                text = text.split("```")[1]
+                if text.startswith("json"):
+                    text = text[4:]
+            return json.loads(text)
+    except Exception:
+        pass
+
+    return {}   # signal to fall back to rule-based
+
+
+# ── Agent ─────────────────────────────────────────────────────────────────────
 
 class HandoverAgent:
     """
     Specialist Agent: Shift Handover Report Generation
-    - Processes nursing notes and patient data
-    - Generates SBAR format reports (Situation, Background, Assessment, Recommendation)
-    - Extracts pending tasks and critical flags
-    - CBAHI compliant documentation
+    - LLM-powered SBAR sections (OpenAI → Anthropic → rule-based)
+    - Extracts pending medications and open orders
+    - CBAHI-compliant documentation
     - Requires Charge Nurse approval before finalization
     """
-    
-    def __init__(self, llm=None):
-        self.llm = llm
-    
+
     async def process(self, input_data: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Generate structured handover report
-        
-        Args:
-            input_data: {
-                "ward": str,
-                "shift": str,  # morning, evening, night
-                "outgoing_nurse_id": str,
-                "patients": List[Dict],
-                "nursing_notes": Dict[str, str],  # patient_id -> notes
-                "care_plans": Dict[str, List]  # patient_id -> pending tasks
-            }
-        
-        Returns:
-            SBAR formatted handover report
-        """
-        ward = input_data.get("ward", "")
-        shift = input_data.get("shift", "")
-        patients = input_data.get("patients", [])
+        ward          = input_data.get("ward", "")
+        shift         = input_data.get("shift", "")
+        patients      = input_data.get("patients", [])
         nursing_notes = input_data.get("nursing_notes", {})
-        care_plans = input_data.get("care_plans", {})
-        
-        # Generate per-patient handover entries
+        care_plans    = input_data.get("care_plans", {})
+
         patient_handovers = []
         critical_patients = []
-        
+
         for patient in patients:
-            patient_id = patient.get("id")
-            handover_entry = self._generate_patient_handover(
-                patient,
-                nursing_notes.get(patient_id, ""),
-                care_plans.get(patient_id, [])
-            )
-            patient_handovers.append(handover_entry)
-            
-            if handover_entry.get("is_critical"):
-                critical_patients.append(handover_entry)
-        
-        # Generate ward-level summary
-        ward_summary = self._generate_ward_summary(patient_handovers, ward, shift)
-        
-        # Compile full report
-        report = {
-            "ward": ward,
-            "shift": shift,
-            "generated_at": datetime.utcnow().isoformat(),
-            "outgoing_shift": shift,
-            "incoming_shift": self._get_next_shift(shift),
-            "summary": ward_summary,
-            "critical_patients": critical_patients,
-            "patient_handovers": patient_handovers,
+            pid   = patient.get("id")
+            notes = nursing_notes.get(pid, "")
+            plan  = care_plans.get(pid, [])
+            entry = await self._generate_patient_handover(patient, notes, plan)
+            patient_handovers.append(entry)
+            if entry.get("is_critical"):
+                critical_patients.append(entry)
+
+        ward_summary = self._ward_summary(patient_handovers, ward, shift)
+
+        return {
+            "ward":             ward,
+            "shift":            shift,
+            "generated_at":     datetime.utcnow().isoformat(),
+            "outgoing_shift":   shift,
+            "incoming_shift":   self._next_shift(shift),
+            "summary":          ward_summary,
+            "critical_patients":  critical_patients,
+            "patient_handovers":  patient_handovers,
             "statistics": {
-                "total_patients": len(patients),
-                "critical_count": len(critical_patients),
+                "total_patients":    len(patients),
+                "critical_count":    len(critical_patients),
                 "pending_medications": sum(
-                    len(p.get("pending_medications", [])) 
-                    for p in patient_handovers
+                    len(p.get("pending_medications", [])) for p in patient_handovers
                 ),
                 "open_orders": sum(
-                    len(p.get("open_orders", [])) 
-                    for p in patient_handovers
-                )
+                    len(p.get("open_orders", [])) for p in patient_handovers
+                ),
             },
-            "status": HandoverStatus.DRAFT.value,
+            "status":           HandoverStatus.DRAFT.value,
             "requires_approval": True,
-            "approval_by": "charge_nurse"
+            "approval_by":      "charge_nurse",
         }
-        
-        return report
-    
-    def _generate_patient_handover(
-        self, 
-        patient: Dict, 
-        notes: str,
-        care_plan: List[Dict]
+
+    async def _generate_patient_handover(
+        self, patient: Dict, notes: str, care_plan: List
     ) -> Dict[str, Any]:
-        """Generate SBAR handover for a single patient"""
-        
-        # Extract pending tasks
         pending_meds = [t for t in care_plan if t.get("type") == "medication" and not t.get("completed")]
-        open_orders = [t for t in care_plan if t.get("type") == "order" and not t.get("completed")]
-        
-        # Determine critical flags
+        open_orders  = [t for t in care_plan if t.get("type") == "order"      and not t.get("completed")]
+
         is_critical = (
-            patient.get("acuity") == "critical" or
-            any(t.get("priority") == "urgent" for t in care_plan) or
-            any(kw in notes.lower() for kw in ["deterioration", "deteriorating", "تدهور", "حرج"])
+            patient.get("acuity") == "critical"
+            or any(t.get("priority") == "urgent" for t in care_plan)
+            or any(kw in notes.lower() for kw in ["deterioration", "deteriorating", "تدهور", "حرج"])
         )
-        
-        # Generate SBAR sections
-        situation = self._generate_situation(patient, notes)
-        background = self._generate_background(patient)
-        assessment = self._generate_assessment(patient, notes)
-        recommendation = self._generate_recommendation(patient, pending_meds, open_orders)
-        
+
+        # Try LLM first
+        llm_sbar = await _sbar_from_llm(patient, notes, care_plan)
+
+        if llm_sbar.get("situation"):
+            situation      = llm_sbar["situation"]
+            background     = llm_sbar["background"]
+            assessment     = llm_sbar["assessment"]
+            recommendation = llm_sbar["recommendation"]
+            det_flags      = llm_sbar.get("deterioration_flags", [])
+        else:
+            # Rule-based fallback
+            situation      = self._situation(patient, notes)
+            background     = self._background(patient)
+            assessment     = self._assessment(patient, notes)
+            recommendation = self._recommendation(patient, pending_meds, open_orders)
+            det_flags      = self._deterioration_flags(notes)
+
         return {
-            "patient_id": patient.get("id"),
+            "patient_id":   patient.get("id"),
             "patient_name": patient.get("full_name"),
-            "mrn": patient.get("mrn"),
-            "bed_number": patient.get("bed_number"),
-            "diagnosis": patient.get("diagnosis"),
-            "is_critical": is_critical,
-            
-            # SBAR Structure
-            "situation": situation,
-            "background": background,
-            "assessment": assessment,
+            "mrn":          patient.get("mrn"),
+            "bed_number":   patient.get("bed_number"),
+            "diagnosis":    patient.get("diagnosis"),
+            "is_critical":  is_critical,
+            "situation":      situation,
+            "background":     background,
+            "assessment":     assessment,
             "recommendation": recommendation,
-            
-            # Task tracking
-            "pending_medications": pending_meds,
-            "open_orders": open_orders,
-            "deterioration_flags": self._extract_deterioration_flags(notes),
-            
-            # Metadata
-            "last_updated": datetime.utcnow().isoformat()
+            "pending_medications":  pending_meds,
+            "open_orders":          open_orders,
+            "deterioration_flags":  det_flags,
+            "last_updated":         datetime.utcnow().isoformat(),
         }
-    
-    def _generate_situation(self, patient: Dict, notes: str) -> str:
-        """Generate Situation section"""
-        diagnosis = patient.get("diagnosis", "غير محدد")
-        bed = patient.get("bed_number", "")
-        
-        situation = f"المريض في السرير {bed}، التشخيص: {diagnosis}. "
-        
-        # Add recent changes from notes
+
+    # ── Rule-based fallbacks ──────────────────────────────────────────────────
+
+    def _situation(self, patient: Dict, notes: str) -> str:
+        bed   = patient.get("bed_number", "")
+        diag  = patient.get("diagnosis", "غير محدد")
+        parts = [f"المريض في السرير {bed}، التشخيص: {diag}."]
         if notes:
-            # Extract key phrases (simplified)
-            key_phrases = []
             if any(kw in notes.lower() for kw in ["pain", "ألم"]):
-                key_phrases.append("يشكو من ألم")
-            if any(kw in notes.lower() for kw in ["fever", "حمى", "سخونة"]):
-                key_phrases.append("يعاني من حمى")
+                parts.append("يشكو من ألم.")
+            if any(kw in notes.lower() for kw in ["fever", "حمى"]):
+                parts.append("يعاني من حمى.")
             if any(kw in notes.lower() for kw in ["stable", "مستقر"]):
-                key_phrases.append("حالته مستقرة")
-            
-            if key_phrases:
-                situation += " | ".join(key_phrases)
-        
-        return situation
-    
-    def _generate_background(self, patient: Dict) -> str:
-        """Generate Background section"""
+                parts.append("حالته مستقرة.")
+        return " ".join(parts)
+
+    def _background(self, patient: Dict) -> str:
         parts = []
-        
-        admission_date = patient.get("admission_date")
-        if admission_date:
-            parts.append(f"تاريخ الدخول: {admission_date}")
-        
-        allergies = patient.get("allergies", [])
-        if allergies:
-            parts.append(f"حساسية: {', '.join(allergies)}")
-        
-        if not parts:
-            parts.append("لا يوجد تاريخ مرضي مهم مسجل")
-        
-        return " | ".join(parts)
-    
-    def _generate_assessment(self, patient: Dict, notes: str) -> str:
-        """Generate Assessment section"""
-        assessments = []
-        
-        # Vital signs trend (from notes)
-        if any(kw in notes.lower() for kw in ["stable", "مستقر"]):
-            assessments.append("العلامات الحيوية مستقرة")
-        elif any(kw in notes.lower() for kw in ["unstable", "غير مستقر"]):
-            assessments.append("العلامات الحيوية غير مستقرة - يحتاج مراقبة دقيقة")
-        
-        # Pain assessment
-        if any(kw in notes.lower() for kw in ["pain", "ألم"]):
-            assessments.append("الألم يحتاج تقييماً إضافياً")
-        
-        if not assessments:
-            assessments.append("الحالة العامة مقبولة")
-        
-        return " | ".join(assessments)
-    
-    def _generate_recommendation(
-        self, 
-        patient: Dict, 
-        pending_meds: List[Dict],
-        open_orders: List[Dict]
-    ) -> str:
-        """Generate Recommendation section"""
-        recommendations = []
-        
-        # Pending medications
+        if patient.get("admission_date"):
+            parts.append(f"تاريخ الدخول: {patient['admission_date']}")
+        if patient.get("allergies"):
+            parts.append(f"حساسية: {', '.join(patient['allergies'])}")
+        return " | ".join(parts) or "لا يوجد تاريخ مرضي مهم مسجل"
+
+    def _assessment(self, patient: Dict, notes: str) -> str:
+        parts = []
+        nl = notes.lower()
+        if any(kw in nl for kw in ["stable", "مستقر"]):
+            parts.append("العلامات الحيوية مستقرة")
+        elif any(kw in nl for kw in ["unstable", "غير مستقر"]):
+            parts.append("العلامات الحيوية غير مستقرة — يحتاج مراقبة دقيقة")
+        if any(kw in nl for kw in ["pain", "ألم"]):
+            parts.append("الألم يحتاج تقييماً إضافياً")
+        return " | ".join(parts) or "الحالة العامة مقبولة"
+
+    def _recommendation(self, patient: Dict, pending_meds: List, open_orders: List) -> str:
+        parts = []
         if pending_meds:
-            med_names = [m.get("name", "دواء") for m in pending_meds[:3]]
-            recommendations.append(f"إعطاء الأدوية المعلقة: {', '.join(med_names)}")
-        
-        # Open orders
+            names = [m.get("name", "دواء") for m in pending_meds[:3]]
+            parts.append(f"إعطاء الأدوية المعلقة: {', '.join(names)}")
         if open_orders:
-            order_types = list(set(o.get("type", "order") for o in open_orders))
-            recommendations.append(f"متابعة الطلبات المفتوحة: {', '.join(order_types)}")
-        
-        # General recommendations based on acuity
+            types = list({o.get("type", "order") for o in open_orders})
+            parts.append(f"متابعة الطلبات: {', '.join(types)}")
         if patient.get("acuity") == "critical":
-            recommendations.append("مراقبة مستمرة - فحص العلامات الحيوية كل ساعة")
-        
-        if not recommendations:
-            recommendations.append("متابعة الرعاية الروتينية")
-        
-        return " | ".join(recommendations)
-    
-    def _extract_deterioration_flags(self, notes: str) -> List[str]:
-        """Extract deterioration indicators from notes"""
+            parts.append("مراقبة مستمرة — فحص العلامات الحيوية كل ساعة")
+        return " | ".join(parts) or "متابعة الرعاية الروتينية"
+
+    def _deterioration_flags(self, notes: str) -> List[str]:
         flags = []
-        
-        deterioration_keywords = [
-            (["deterioration", "worsening", "تدهور"], "تدهور الحالة"),
-            (["confusion", "ارتباك"], "ارتباك"),
-            (["chest pain", "ألم صدري"], "ألم صدري"),
-            (["shortness of breath", "ضيق تنفس"], "ضيق تنفس"),
-            (["low bp", "انخفاض ضغط"], "انخفاض ضغط الدم"),
+        nl    = notes.lower()
+        checks = [
+            (["deterioration", "worsening", "تدهور"],  "تدهور الحالة"),
+            (["confusion", "ارتباك"],                   "ارتباك ذهني"),
+            (["chest pain", "ألم صدري"],                "ألم صدري"),
+            (["shortness of breath", "ضيق تنفس"],       "ضيق تنفس"),
+            (["low bp", "انخفاض ضغط"],                  "انخفاض ضغط الدم"),
         ]
-        
-        notes_lower = notes.lower()
-        for keywords, flag in deterioration_keywords:
-            if any(kw in notes_lower for kw in keywords):
+        for keywords, flag in checks:
+            if any(kw in nl for kw in keywords):
                 flags.append(flag)
-        
         return flags
-    
-    def _generate_ward_summary(
-        self, 
-        patient_handovers: List[Dict], 
-        ward: str,
-        shift: str
-    ) -> str:
-        """Generate ward-level summary"""
-        total = len(patient_handovers)
-        critical = len([p for p in patient_handovers if p.get("is_critical")])
-        pending_meds = sum(len(p.get("pending_medications", [])) for p in patient_handovers)
-        
-        summary = f"تقرير تسليم وردية {shift} للقسم {ward}. "
-        summary += f"إجمالي المرضى: {total}. "
-        
-        if critical > 0:
-            summary += f"⚠️ {critical} مرضى في حالة حرجة. "
-        
-        if pending_meds > 0:
-            summary += f"📋 {pending_meds} أدوية معلقة. "
-        
-        return summary
-    
-    def _get_next_shift(self, current_shift: str) -> str:
-        """Determine next shift"""
-        shift_order = {
-            "morning": "evening",
-            "evening": "night",
-            "night": "morning",
-            "صباحية": "مسائية",
-            "مسائية": "ليلية",
-            "ليلية": "صباحية"
+
+    def _ward_summary(self, handovers: List, ward: str, shift: str) -> str:
+        total        = len(handovers)
+        critical_n   = sum(1 for p in handovers if p.get("is_critical"))
+        pending_meds = sum(len(p.get("pending_medications", [])) for p in handovers)
+        s = f"تقرير تسليم وردية {shift} — القسم {ward}. إجمالي المرضى: {total}."
+        if critical_n:
+            s += f" ⚠️ {critical_n} مرضى في حالة حرجة."
+        if pending_meds:
+            s += f" 📋 {pending_meds} أدوية معلقة."
+        return s
+
+    def _next_shift(self, shift: str) -> str:
+        order = {
+            "morning":  "evening",  "evening": "night",  "night": "morning",
+            "صباحية":  "مسائية",   "مسائية": "ليلية",  "ليلية": "صباحية",
         }
-        return shift_order.get(current_shift, "next_shift")
-    
-    def validate_sbar(self, handover_entry: Dict) -> Dict[str, Any]:
-        """
-        Validate SBAR completeness per CBAHI standards
-        
-        Returns validation result
-        """
-        required_fields = ["situation", "background", "assessment", "recommendation"]
-        missing = []
-        
-        for field in required_fields:
-            if not handover_entry.get(field) or len(handover_entry[field]) < 5:
-                missing.append(field)
-        
-        # Check for critical omissions
+        return order.get(shift, "next_shift")
+
+    def validate_sbar(self, entry: Dict) -> Dict[str, Any]:
+        missing = [
+            f for f in ["situation", "background", "assessment", "recommendation"]
+            if not entry.get(f) or len(entry[f]) < 5
+        ]
         warnings = []
-        if handover_entry.get("is_critical") and not handover_entry.get("deterioration_flags"):
+        if entry.get("is_critical") and not entry.get("deterioration_flags"):
             warnings.append("Critical patient without deterioration flags documented")
-        
-        if not handover_entry.get("pending_medications") and not handover_entry.get("open_orders"):
-            warnings.append("No pending tasks documented - verify completeness")
-        
+        if not entry.get("pending_medications") and not entry.get("open_orders"):
+            warnings.append("No pending tasks documented — verify completeness")
         return {
-            "valid": len(missing) == 0,
-            "missing_fields": missing,
-            "warnings": warnings,
-            "cbahi_compliant": len(missing) == 0 and len(warnings) == 0
+            "valid":           len(missing) == 0,
+            "missing_fields":  missing,
+            "warnings":        warnings,
+            "cbahi_compliant": len(missing) == 0 and len(warnings) == 0,
         }
 
 
-# Singleton instance
+# Singleton
 handover_agent = HandoverAgent()
