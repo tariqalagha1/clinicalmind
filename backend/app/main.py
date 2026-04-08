@@ -29,6 +29,7 @@ from .agents.lab_summary import lab_summary_agent
 from .agents.handover import handover_agent
 from .key_routes import router as keys_router, validate_api_key
 from .key_management_routes import router as key_management_router
+from .billing_routes import router as billing_router
 
 
 # Database configuration
@@ -76,6 +77,7 @@ security = HTTPBearer()
 app.include_router(auth_router)
 app.include_router(keys_router)
 app.include_router(key_management_router)
+app.include_router(billing_router)
 
 
 # ============================================================================

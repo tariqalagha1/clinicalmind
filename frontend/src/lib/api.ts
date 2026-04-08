@@ -110,6 +110,32 @@ export const handoverApi = {
     fetchApi(`/api/handovers/ward/${wardId}`),
 }
 
+// Billing API
+export const billingApi = {
+  createCheckout: (input: { plan: string; tenant_id: string }) =>
+    fetchApi<{ checkout_url: string; session_id: string }>('/billing/checkout', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  getSubscription: (tenantId: string) =>
+    fetchApi<{
+      tenant_id: string
+      plan: string
+      subscription_status: string
+      stripe_subscription_id: string | null
+      current_period_end: string | null
+      trial_ends_at: string | null
+      permissions: string[]
+    }>(`/billing/subscription/${tenantId}`),
+
+  openPortal: (tenantId: string) =>
+    fetchApi<{ portal_url: string }>('/billing/portal', {
+      method: 'POST',
+      body: JSON.stringify({ tenant_id: tenantId }),
+    }),
+}
+
 // Orchestration API
 export const orchestrateApi = {
   process: (input: {

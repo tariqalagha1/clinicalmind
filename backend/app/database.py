@@ -256,6 +256,12 @@ class Tenant(Base):
     is_active  = Column(Boolean,     default=True)
     created_at = Column(DateTime,    default=datetime.utcnow)
     notes      = Column(String(500))
+    # Stripe billing
+    stripe_customer_id      = Column(String(100), nullable=True)
+    stripe_subscription_id  = Column(String(100), nullable=True)
+    subscription_status     = Column(String(50),  default="trialing")  # trialing | active | past_due | canceled
+    trial_ends_at           = Column(DateTime,    nullable=True)
+    current_period_end      = Column(DateTime,    nullable=True)
 
 
 class APIKey(Base):
