@@ -148,3 +148,109 @@ export const orchestrateApi = {
       body: JSON.stringify(input),
     }),
 }
+
+// Admin API — uses X-Admin-Secret header instead of Bearer token
+async function fetchAdmin<T>(
+  endpoint: string,
+  adminSecret: string,
+  options: RequestInit = {}
+): Promise<{ data?: T; error?: string }> {
+  try {
+    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Admin-Secret': adminSecret,
+        ...options.headers,
+      },
+    })
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}))
+      return { error: (err as { detail?: string }).detail || `API error ${response.status}` }
+    }
+    const data = await response.json()
+    return { data }
+  } catch (error) {
+    return { error: (error as Error).message }
+  }
+}
+
+export const adminApi = {
+  // Stats
+  getStats: (secret: string) =>
+    fetchAdmin<{
+      total_tenants: number
+      active_tenants: number
+      total_keys: number
+      active_keys: number
+      total_api_calls: number
+      plan_breakdown: Record<string, number>
+    }>('/admin/stats', secret),
+
+  // Tenants
+  listTenants: (secret: string) =>
+    fetchAdmin<Array<{
+      tenant_id: string
+      name: string
+      name_ar: string
+      slug: string
+      plan: string
+      is_active: boolean
+      active_keys: number
+      created_at: string
+    }>>('/admin/keys/tenants', secret),
+
+  createTenant: (secret: string, body: { name: string; name_ar?: string; slug: string; plan?: string; notes?: string }) =>
+    fetchAdmin('/admin/keys/tenants', secret, { method: 'POST', body: JSON.stringify(body) }),
+
+  changePlan: (secret: string, tenantId: string, newPlan: string) =>
+    fetchAdmin(`/admin/keys/tenants/${tenantId}/plan?new_plan=${encodeURIComponent(newPlan)}`, secret, { method: 'PATCH' }),
+
+  suspendTenant: (secret: string, tenantId: string) =>
+    fetchAdmin(`/admin/keys/tenants/${tenantId}/suspend`, secret, { method: 'PATCH' }),
+
+  reactivateTenant: (secret: string, tenantId: string) =>
+    fetchAdmin(`/admin/tenants/${tenantId}/reactivate`, secret, { method: 'PATCH' }),
+
+  // Keys
+  listKeys: (secret: string, tenantId: string) =>
+    fetchAdmin<Array<{
+      key_id: string
+      label: string
+      key_prefix: string
+      permissions: string[]
+      is_active: boolean
+      calls_total: number
+      last_used_at: string
+      expires_at: string
+      created_at: string
+    }>>(`/admin/keys/list/${tenantId}`, secret),
+
+  generateKey: (secret: string, body: { tenant_id: string; label: string; expires_days?: number }) =>
+    fetchAdmin<{ key_id: string; raw_key: string; key_prefix: string; permissions: string[]; warning: string }>(
+      '/admin/keys/generate', secret, { method: 'POST', body: JSON.stringify(body) }
+    ),
+
+  revokeKey: (secret: string, keyId: string, reason?: string) =>
+    fetchAdmin('/admin/keys/revoke', secret, { method: 'POST', body: JSON.stringify({ key_id: keyId, reason }) }),
+
+  rotateKey: (secret: string, keyId: string) =>
+    fetchAdmin<{ status: string; old_key_id: string; new_key_id: string; raw_key: string }>(
+      `/admin/keys/${keyId}/rotate`, secret, { method: 'POST' }
+    ),
+
+  suspendKey: (secret: string, keyId: string, reason?: string) =>
+    fetchAdmin(`/admin/keys/${keyId}/suspend?reason=${encodeURIComponent(reason || '')}`, secret, { method: 'POST' }),
+
+  reactivateKey: (secret: string, keyId: string) =>
+    fetchAdmin(`/admin/keys/${keyId}/reactivate`, secret, { method: 'POST' }),
+
+  extendExpiry: (secret: string, keyId: string, additionalDays: number) =>
+    fetchAdmin(`/admin/keys/${keyId}/extend-expiry`, secret, {
+      method: 'POST',
+      body: JSON.stringify({ additional_days: additionalDays }),
+    }),
+
+  getAuditLog: (secret: string, tenantId: string) =>
+    fetchAdmin<Array<{ action: string; detail: string; timestamp: string }>>(`/admin/keys/audit/${tenantId}`, secret),
+}

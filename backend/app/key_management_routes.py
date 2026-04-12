@@ -1,368 +1,161 @@
 """
-API Key Management Routes
-Admin endpoints for managing API keys with advanced features
+Admin Advanced API Routes — DB-backed
+Additional endpoints for key lifecycle management and global stats.
+All endpoints require X-Admin-Secret header.
+Prefix /admin avoids route conflicts with key_routes.py (/admin/keys).
 """
-
-from typing import Optional, Literal
-from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, status
+import os
+from datetime import datetime, timedelta
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+from sqlalchemy import func
 from pydantic import BaseModel, Field
 
-from .api_key_manager import (
-    api_key_manager, 
-    KeyType, 
-    KeyStatus,
-    APIKey
+from .database import (
+    Tenant, APIKey, KeyAuditLog,
+    make_key, PLAN_PERMISSIONS
 )
-from .key_routes import admin_only as validate_admin
+from .key_routes import admin_only, get_db
 
-router = APIRouter(prefix="/admin/keys", tags=["API Key Management"])
-
-
-# ============================================================================
-# Request/Response Models
-# ============================================================================
-
-class GenerateKeyRequest(BaseModel):
-    tenant_id: str
-    label: str = ""
-    key_type: Literal["permanent", "temporary", "rotating", "ephemeral"] = "permanent"
-    expires_in_days: Optional[int] = None
-    max_usage_limit: Optional[int] = None
-    rate_limit_per_minute: int = 60
-    auto_rotate: bool = False
-    rotation_interval_hours: Optional[int] = None
-    pool_size: Optional[int] = None
+router = APIRouter(prefix="/admin", tags=["Admin Management"])
 
 
-class GenerateCircularPoolRequest(BaseModel):
-    tenant_id: str
-    pool_size: int = Field(default=5, ge=2, le=10)
-    rotation_interval_hours: int = Field(default=24, ge=1, le=168)
-    expires_in_days: int = Field(default=30, ge=1, le=365)
-
-
-class KeyResponse(BaseModel):
-    id: str
-    tenant_id: str
-    key_prefix: str
-    key_type: str
-    status: str
-    created_at: datetime
-    expires_at: Optional[datetime]
-    last_used_at: Optional[datetime]
-    usage_count: int
-    rate_limit_per_minute: int
-    max_usage_limit: Optional[int]
-    metadata: dict
-    parent_key_id: Optional[str]
-    is_valid: bool
-
-
-class KeyWithRawKeyResponse(KeyResponse):
-    raw_key: str  # Only shown once during generation
-
-
-class KeyStatsResponse(BaseModel):
-    total_keys: int
-    active_keys: int
-    expired_keys: int
-    revoked_keys: int
-    suspended_keys: int
-    rotated_keys: int
-    circular_pool_size: int
-    total_usage: int
-    keys_by_type: dict
-
-
-class RevokeKeyRequest(BaseModel):
-    reason: str = ""
-
-
-class ExtendExpiryRequest(BaseModel):
+class ExtendExpiryIn(BaseModel):
     additional_days: int = Field(ge=1, le=365)
 
 
-# ============================================================================
-# Helper Functions
-# ============================================================================
+# ── Global Stats ──────────────────────────────────────────────────
 
-def key_to_response(key: APIKey, include_raw: bool = False, raw_key: str = None) -> dict:
-    """Convert APIKey to response dict"""
-    response = {
-        "id": key.id,
-        "tenant_id": key.tenant_id,
-        "key_prefix": key.key_prefix,
-        "key_type": key.key_type.value,
-        "status": key.status.value,
-        "created_at": key.created_at,
-        "expires_at": key.expires_at,
-        "last_used_at": key.last_used_at,
-        "usage_count": key.usage_count,
-        "rate_limit_per_minute": key.rate_limit_per_minute,
-        "max_usage_limit": key.max_usage_limit,
-        "metadata": key.metadata,
-        "parent_key_id": key.parent_key_id,
-        "is_valid": key.is_valid()
+@router.get("/stats")
+def global_stats(db: Session = Depends(get_db), _=Depends(admin_only)):
+    """Dashboard overview: tenant counts, key counts, total API calls, plan breakdown."""
+    total_tenants  = db.query(func.count(Tenant.id)).scalar() or 0
+    active_tenants = db.query(func.count(Tenant.id)).filter(Tenant.is_active == True).scalar() or 0
+    total_keys     = db.query(func.count(APIKey.id)).scalar() or 0
+    active_keys    = db.query(func.count(APIKey.id)).filter(APIKey.is_active == True).scalar() or 0
+    total_calls    = db.query(func.sum(APIKey.calls_total)).scalar() or 0
+
+    plan_breakdown = {
+        plan: db.query(func.count(Tenant.id))
+                .filter(Tenant.plan == plan, Tenant.is_active == True)
+                .scalar() or 0
+        for plan in PLAN_PERMISSIONS
     }
-    
-    if include_raw and raw_key:
-        response["raw_key"] = raw_key
-    
-    return response
 
-
-# ============================================================================
-# Routes
-# ============================================================================
-
-@router.post("/generate", response_model=KeyWithRawKeyResponse)
-async def generate_api_key(
-    request: GenerateKeyRequest,
-    admin: dict = Depends(validate_admin)
-):
-    """
-    Generate a new API key with advanced settings
-    
-    Key Types:
-    - permanent: Never expires (unless specified)
-    - temporary: Limited usage count, auto-expires after max uses
-    - rotating: Part of circular pool, auto-rotates
-    - ephemeral: Short-lived, auto-rotates frequently
-    """
-    try:
-        # Build rotation policy if auto-rotate enabled
-        rotation_policy = None
-        if request.auto_rotate or request.key_type in ["rotating", "ephemeral"]:
-            rotation_policy = {
-                "auto_rotate": True,
-                "rotation_interval_hours": request.rotation_interval_hours or 24,
-                "pool_size": request.pool_size or 5
-            }
-        
-        # Generate key
-        key_data = api_key_manager.generate_key(
-            tenant_id=request.tenant_id,
-            key_type=KeyType(request.key_type),
-            label=request.label,
-            expires_in_days=request.expires_in_days,
-            max_usage_limit=request.max_usage_limit,
-            rate_limit_per_minute=request.rate_limit_per_minute,
-            rotation_policy=rotation_policy
-        )
-        
-        return key_to_response(
-            key_data['key_obj'], 
-            include_raw=True, 
-            raw_key=key_data['raw_key']
-        )
-        
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate key: {str(e)}"
-        )
-
-
-@router.post("/generate-circular-pool")
-async def generate_circular_pool(
-    request: GenerateCircularPoolRequest,
-    admin: dict = Depends(validate_admin)
-):
-    """
-    Generate a circular pool of rotating API keys
-    
-    Returns multiple keys that rotate automatically.
-    Each request uses the next key in the pool (circular fashion).
-    """
-    try:
-        keys_data = api_key_manager.generate_circular_pool(
-            tenant_id=request.tenant_id,
-            pool_size=request.pool_size,
-            rotation_interval_hours=request.rotation_interval_hours,
-            expires_in_days=request.expires_in_days
-        )
-        
-        return {
-            "message": f"Generated {len(keys_data)} keys in circular pool",
-            "pool_size": request.pool_size,
-            "rotation_interval_hours": request.rotation_interval_hours,
-            "keys": [
-                key_to_response(
-                    kd['key_obj'], 
-                    include_raw=True, 
-                    raw_key=kd['raw_key']
-                )
-                for kd in keys_data
-            ]
-        }
-        
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate circular pool: {str(e)}"
-        )
-
-
-@router.get("/tenant/{tenant_id}", response_model=list[KeyResponse])
-async def get_tenant_keys(
-    tenant_id: str,
-    include_expired: bool = False,
-    admin: dict = Depends(validate_admin)
-):
-    """Get all API keys for a tenant"""
-    keys = api_key_manager.get_tenant_keys(tenant_id, include_expired)
-    return [key_to_response(k) for k in keys]
-
-
-@router.get("/stats/{tenant_id}", response_model=KeyStatsResponse)
-async def get_key_stats(
-    tenant_id: str,
-    admin: dict = Depends(validate_admin)
-):
-    """Get API key statistics for a tenant"""
-    return api_key_manager.get_key_stats(tenant_id)
-
-
-@router.post("/{key_id}/revoke")
-async def revoke_key(
-    key_id: str,
-    request: RevokeKeyRequest,
-    admin: dict = Depends(validate_admin)
-):
-    """Revoke an API key (permanent deactivation)"""
-    success = api_key_manager.revoke_key(key_id, request.reason)
-    
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Key not found"
-        )
-    
-    return {"message": "Key revoked successfully", "key_id": key_id}
-
-
-@router.post("/{key_id}/rotate")
-async def rotate_key(
-    key_id: str,
-    admin: dict = Depends(validate_admin)
-):
-    """
-    Manually rotate a key
-    
-    Generates a new key and marks the old one as rotated.
-    The new key inherits settings from the old key.
-    """
-    new_key_data = api_key_manager.rotate_key(key_id)
-    
-    if not new_key_data:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Key not found"
-        )
-    
     return {
-        "message": "Key rotated successfully",
-        "old_key_id": key_id,
-        "new_key": key_to_response(
-            new_key_data['key_obj'],
-            include_raw=True,
-            raw_key=new_key_data['raw_key']
-        )
+        "total_tenants":   total_tenants,
+        "active_tenants":  active_tenants,
+        "total_keys":      total_keys,
+        "active_keys":     active_keys,
+        "total_api_calls": total_calls,
+        "plan_breakdown":  plan_breakdown,
     }
 
 
-@router.post("/{key_id}/suspend")
-async def suspend_key(
-    key_id: str,
-    reason: str = "",
-    admin: dict = Depends(validate_admin)
-):
-    """Temporarily suspend a key (can be reactivated)"""
-    success = api_key_manager.suspend_key(key_id, reason)
-    
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Key not found or already suspended/expired"
-        )
-    
-    return {"message": "Key suspended successfully", "key_id": key_id}
+# ── Tenant reactivation (suspend is in key_routes.py) ────────────
+
+@router.patch("/tenants/{tenant_id}/reactivate")
+def reactivate_tenant(tenant_id: str, db: Session = Depends(get_db), _=Depends(admin_only)):
+    t = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if not t:
+        raise HTTPException(404, "Tenant not found")
+    t.is_active = True
+    db.commit()
+    return {"status": "active", "tenant_id": tenant_id}
 
 
-@router.post("/{key_id}/reactivate")
-async def reactivate_key(
-    key_id: str,
-    admin: dict = Depends(validate_admin)
-):
-    """Reactivate a suspended key"""
-    success = api_key_manager.reactivate_key(key_id)
-    
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Key not found, not suspended, or expired"
-        )
-    
-    return {"message": "Key reactivated successfully", "key_id": key_id}
+# ── Key detail ────────────────────────────────────────────────────
 
-
-@router.post("/{key_id}/extend-expiry")
-async def extend_key_expiry(
-    key_id: str,
-    request: ExtendExpiryRequest,
-    admin: dict = Depends(validate_admin)
-):
-    """Extend the expiry date of a key"""
-    success = api_key_manager.extend_expiry(key_id, request.additional_days)
-    
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Key not found"
-        )
-    
-    return {
-        "message": f"Key expiry extended by {request.additional_days} days",
-        "key_id": key_id
-    }
-
-
-@router.get("/{key_id}", response_model=KeyResponse)
-async def get_key_details(
-    key_id: str,
-    admin: dict = Depends(validate_admin)
-):
-    """Get detailed information about a specific key"""
-    key = api_key_manager.keys_by_id.get(key_id)
-    
+@router.get("/keys/{key_id}")
+def get_key_detail(key_id: str, db: Session = Depends(get_db), _=Depends(admin_only)):
+    key = db.query(APIKey).filter(APIKey.id == key_id).first()
     if not key:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Key not found"
-        )
-    
-    return key_to_response(key)
-
-
-@router.get("/{key_id}/usage-history")
-async def get_key_usage_history(
-    key_id: str,
-    admin: dict = Depends(validate_admin)
-):
-    """Get usage history for a key"""
-    key = api_key_manager.keys_by_id.get(key_id)
-    
-    if not key:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Key not found"
-        )
-    
+        raise HTTPException(404, "Key not found")
     return {
-        "key_id": key_id,
-        "usage_count": key.usage_count,
-        "last_used_at": key.last_used_at,
-        "created_at": key.created_at,
-        "metadata": key.metadata
+        "key_id":           key.id,
+        "tenant_id":        key.tenant_id,
+        "label":            key.label,
+        "key_prefix":       key.key_prefix,
+        "permissions":      key.permissions,
+        "is_active":        key.is_active,
+        "calls_total":      key.calls_total,
+        "rate_limit_per_min": key.rate_limit_per_min,
+        "last_used_at":     str(key.last_used_at) if key.last_used_at else None,
+        "expires_at":       str(key.expires_at) if key.expires_at else None,
+        "created_at":       str(key.created_at),
     }
+
+
+# ── Key lifecycle ─────────────────────────────────────────────────
+
+@router.post("/keys/{key_id}/rotate")
+def rotate_key(key_id: str, db: Session = Depends(get_db), _=Depends(admin_only)):
+    """Deactivate old key, generate replacement inheriting same settings."""
+    old = db.query(APIKey).filter(APIKey.id == key_id, APIKey.is_active == True).first()
+    if not old:
+        raise HTTPException(404, "Active key not found")
+    tenant = db.query(Tenant).filter(Tenant.id == old.tenant_id).first()
+    slug = tenant.slug if tenant else "unknown"
+    raw_key, key_hash, key_prefix = make_key(slug)
+    new = APIKey(
+        tenant_id=old.tenant_id,
+        key_hash=key_hash,
+        key_prefix=key_prefix,
+        label=f"{old.label} (rotated)",
+        permissions=old.permissions,
+        expires_at=old.expires_at,
+        rate_limit_per_min=old.rate_limit_per_min,
+    )
+    old.is_active = False
+    db.add(new)
+    db.add(KeyAuditLog(key_id=old.id,  tenant_id=old.tenant_id,  action="key_rotated", detail=f"Replaced by new key"))
+    db.add(KeyAuditLog(key_id=new.id,  tenant_id=new.tenant_id,  action="key_created", detail=f"Rotation of {key_id}"))
+    db.commit()
+    return {
+        "status":        "rotated",
+        "old_key_id":    key_id,
+        "new_key_id":    new.id,
+        "new_key_prefix": new.key_prefix,
+        "raw_key":       raw_key,
+        "warning":       "Store this key securely — it will NOT be shown again.",
+    }
+
+
+@router.post("/keys/{key_id}/suspend")
+def suspend_key(key_id: str, reason: str = "", db: Session = Depends(get_db), _=Depends(admin_only)):
+    """Temporarily suspend a key (can be reactivated)."""
+    key = db.query(APIKey).filter(APIKey.id == key_id, APIKey.is_active == True).first()
+    if not key:
+        raise HTTPException(404, "Active key not found")
+    key.is_active = False
+    db.add(KeyAuditLog(key_id=key.id, tenant_id=key.tenant_id, action="key_suspended", detail=reason or "No reason given"))
+    db.commit()
+    return {"status": "suspended", "key_id": key_id}
+
+
+@router.post("/keys/{key_id}/reactivate")
+def reactivate_key(key_id: str, db: Session = Depends(get_db), _=Depends(admin_only)):
+    """Reactivate a suspended key (must not be expired)."""
+    key = db.query(APIKey).filter(APIKey.id == key_id).first()
+    if not key:
+        raise HTTPException(404, "Key not found")
+    if key.expires_at and key.expires_at < datetime.utcnow():
+        raise HTTPException(400, "Cannot reactivate an expired key")
+    key.is_active = True
+    db.add(KeyAuditLog(key_id=key.id, tenant_id=key.tenant_id, action="key_reactivated", detail=""))
+    db.commit()
+    return {"status": "active", "key_id": key_id}
+
+
+@router.post("/keys/{key_id}/extend-expiry")
+def extend_expiry(key_id: str, body: ExtendExpiryIn, db: Session = Depends(get_db), _=Depends(admin_only)):
+    """Extend expiry from current expiry date (or now if already expired)."""
+    key = db.query(APIKey).filter(APIKey.id == key_id).first()
+    if not key:
+        raise HTTPException(404, "Key not found")
+    base = key.expires_at if (key.expires_at and key.expires_at > datetime.utcnow()) else datetime.utcnow()
+    key.expires_at = base + timedelta(days=body.additional_days)
+    db.add(KeyAuditLog(key_id=key.id, tenant_id=key.tenant_id, action="expiry_extended", detail=f"+{body.additional_days} days → {key.expires_at.date()}"))
+    db.commit()
+    return {"status": "extended", "key_id": key_id, "new_expires_at": str(key.expires_at)}
